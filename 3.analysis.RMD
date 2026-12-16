@@ -1,0 +1,257 @@
+```{r}
+library(readxl)
+library(dplyr)
+library(lme4)
+library(lmerTest)
+library(MuMIn)
+
+predictors <- c(
+  "Stroke", "C1.LogCF", "C2.LogCF",
+  "C1.LogFS.Type", "C2.LogFS.Type",
+  "C1.LogNoM", "DistC", "activation"
+)
+
+df <- read_excel("LDT.xlsx") %>%
+  filter(Real == 2) %>%
+  mutate(
+    C1 = factor(C1),
+    C2 = factor(C2),
+    ACC = 100 - as.numeric(ERR),
+    across(all_of(c("zRT", predictors)), as.numeric)
+  )
+
+prepare_data <- function(data, outcome) {
+  data %>%
+    select(all_of(c("Word", "C1", "C2", outcome, predictors))) %>%
+    filter(complete.cases(.)) %>%
+    filter(if_all(
+      all_of(c(outcome, predictors)), is.finite
+    )) %>%
+    mutate(across(
+      all_of(predictors), ~ as.numeric(scale(.x))
+    )) %>%
+    droplevels()
+}
+
+df_rt <- prepare_data(df, "zRT")
+df_acc <- prepare_data(df, "ACC")
+
+cat("RT N:", nrow(df_rt), "\n")
+cat("ACC N:", nrow(df_acc), "\n")
+
+cat("Activation-RT correlation:",
+    cor(df_rt$activation, df_rt$zRT), "\n")
+
+cat("Activation-ACC correlation:",
+    cor(df_acc$activation, df_acc$ACC), "\n")
+
+ctrl <- lmerControl(
+  optimizer = "bobyqa",
+  optCtrl = list(maxfun = 200000)
+)
+
+rt_m2 <- lmer(
+  zRT ~ Stroke + C1.LogCF + C2.LogCF +
+    C1.LogFS.Type + C2.LogFS.Type +
+    C1.LogNoM + DistC + DistC:C2.LogCF +
+    (1 | C1) + (1 | C2),
+  data = df_rt,
+  REML = FALSE,
+  control = ctrl
+)
+
+rt_m3 <- update(rt_m2, . ~ . + activation)
+
+acc_m2 <- lmer(
+  ACC ~ Stroke + C1.LogCF + C2.LogCF +
+    C1.LogFS.Type + C2.LogFS.Type +
+    C1.LogNoM + DistC +
+    (1 | C1) + (1 | C2),
+  data = df_acc,
+  REML = FALSE,
+  control = ctrl
+)
+
+acc_m3 <- update(acc_m2, . ~ . + activation)
+
+get_stats <- function(model, outcome, name) {
+  r2 <- r.squaredGLMM(model)
+
+  data.frame(
+    Outcome = outcome,
+    Model = name,
+    N = nobs(model),
+    R2m = unname(r2[1, "R2m"]),
+    R2c = unname(r2[1, "R2c"]),
+    AIC = AIC(model),
+    BIC = BIC(model),
+    LogLik = as.numeric(logLik(model)),
+    Singular = isSingular(model)
+  )
+}
+
+model_fit <- bind_rows(
+  get_stats(rt_m2, "RT", "M2"),
+  get_stats(rt_m3, "RT", "M3"),
+  get_stats(acc_m2, "ACC", "M2"),
+  get_stats(acc_m3, "ACC", "M3")
+)
+
+compare_models <- function(m2, m3, outcome) {
+  test <- anova(m2, m3, refit = FALSE)
+  r2_m2 <- r.squaredGLMM(m2)[1, "R2m"]
+  r2_m3 <- r.squaredGLMM(m3)[1, "R2m"]
+
+  data.frame(
+    Outcome = outcome,
+    N = nobs(m3),
+    Chi_square = test$Chisq[2],
+    df = test$Df[2],
+    p = test$`Pr(>Chisq)`[2],
+    R2m_M2 = unname(r2_m2),
+    R2m_M3 = unname(r2_m3),
+    Delta_R2m = unname(r2_m3 - r2_m2),
+    Delta_R2m_pp = 100 * unname(r2_m3 - r2_m2),
+    Delta_AIC = AIC(m3) - AIC(m2),
+    Delta_BIC = BIC(m3) - BIC(m2)
+  )
+}
+
+model_comparison <- bind_rows(
+  compare_models(rt_m2, rt_m3, "RT"),
+  compare_models(acc_m2, acc_m3, "ACC")
+)
+
+get_fixed <- function(model, outcome, name) {
+  out <- as.data.frame(coef(summary(model)))
+  ci <- confint(model, parm = "beta_", method = "Wald")
+
+  out$Predictor <- rownames(out)
+  out$CI_lower <- ci[out$Predictor, 1]
+  out$CI_upper <- ci[out$Predictor, 2]
+  out$Outcome <- outcome
+  out$Model <- name
+  rownames(out) <- NULL
+
+  out %>% relocate(Outcome, Model, Predictor)
+}
+
+fixed_effects <- bind_rows(
+  get_fixed(rt_m2, "RT", "M2"),
+  get_fixed(rt_m3, "RT", "M3"),
+  get_fixed(acc_m2, "ACC", "M2"),
+  get_fixed(acc_m3, "ACC", "M3")
+)
+
+activation_effects <- fixed_effects %>%
+  filter(Predictor == "activation")
+
+print(model_fit, digits = 5)
+print(model_comparison, digits = 5)
+print(activation_effects, digits = 5)
+
+write.csv(
+  model_fit,
+  "Activation_Model_Fit.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  model_comparison,
+  "Activation_Model_Comparison.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  fixed_effects,
+  "Activation_Fixed_Effects.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  activation_effects,
+  "Activation_Effects.csv",
+  row.names = FALSE
+)
+
+saveRDS(
+  list(RT = rt_m3, ACC = acc_m3),
+  "Activation_M3_Models.rds"
+)
+```
+```{r}
+df_filtered <- df %>%
+  filter(!is.na(ACC), ACC >= 70)
+
+df_rt <- prepare_data(df_filtered, "zRT")
+df_acc <- prepare_data(df_filtered, "ACC")
+
+cat("RT N:", nrow(df_rt), "\n")
+cat("ACC N:", nrow(df_acc), "\n")
+
+cat("Activation-RT correlation:",
+    cor(df_rt$activation, df_rt$zRT), "\n")
+
+cat("Activation-ACC correlation:",
+    cor(df_acc$activation, df_acc$ACC), "\n")
+
+rt_m2 <- lmer(
+  zRT ~ Stroke + C1.LogCF + C2.LogCF +
+    C1.LogFS.Type + C2.LogFS.Type +
+    C1.LogNoM + DistC + DistC:C2.LogCF +
+    (1 | C1) + (1 | C2),
+  data = df_rt,
+  REML = FALSE,
+  control = ctrl
+)
+
+rt_m3 <- update(rt_m2, . ~ . + activation)
+
+acc_m2 <- lmer(
+  ACC ~ Stroke + C1.LogCF + C2.LogCF +
+    C1.LogFS.Type + C2.LogFS.Type +
+    C1.LogNoM + DistC +
+    (1 | C1) + (1 | C2),
+  data = df_acc,
+  REML = FALSE,
+  control = ctrl
+)
+
+acc_m3 <- update(acc_m2, . ~ . + activation)
+
+model_fit <- bind_rows(
+  get_stats(rt_m2, "RT", "M2"),
+  get_stats(rt_m3, "RT", "M3"),
+  get_stats(acc_m2, "ACC", "M2"),
+  get_stats(acc_m3, "ACC", "M3")
+)
+
+model_comparison <- bind_rows(
+  compare_models(rt_m2, rt_m3, "RT"),
+  compare_models(acc_m2, acc_m3, "ACC")
+)
+
+fixed_effects <- bind_rows(
+  get_fixed(rt_m2, "RT", "M2"),
+  get_fixed(rt_m3, "RT", "M3"),
+  get_fixed(acc_m2, "ACC", "M2"),
+  get_fixed(acc_m3, "ACC", "M3")
+)
+
+activation_effects <- fixed_effects %>%
+  filter(Predictor == "activation")
+
+print(model_fit, digits = 5)
+print(model_comparison, digits = 5)
+print(activation_effects, digits = 5)
+
+write.csv(model_fit, "ERR30_Model_Fit.csv", row.names = FALSE)
+write.csv(model_comparison, "ERR30_Model_Comparison.csv", row.names = FALSE)
+write.csv(fixed_effects, "ERR30_Fixed_Effects.csv", row.names = FALSE)
+write.csv(activation_effects, "ERR30_Activation_Effects.csv", row.names = FALSE)
+
+saveRDS(
+  list(RT = rt_m3, ACC = acc_m3),
+  "ERR30_M3_Models.rds"
+)
+```
